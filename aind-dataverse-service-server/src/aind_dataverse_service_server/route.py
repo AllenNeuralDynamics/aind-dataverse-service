@@ -78,7 +78,8 @@ async def get_dataverse_access_token(
         client_id=settings.client_id,
         client_secret=settings.client_secret.get_secret_value(),
     )
-    access_token = credential.get_token(scope_url)
+    # get_token makes a blocking HTTP request, so keep it off the event loop
+    access_token = await to_thread(credential.get_token, scope_url)
     return {"token": access_token.token, "expires_on": access_token.expires_on}
 
 
@@ -95,11 +96,15 @@ async def get_access_token() -> str:
     str
 
     """
-    credentials: AccessToken = ClientSecretCredential(
+    credential = ClientSecretCredential(
         tenant_id=settings.tenant_id,
         client_id=settings.client_id,
         client_secret=settings.client_secret.get_secret_value(),
-    ).get_token(settings.flow_scope)
+    )
+    # get_token makes a blocking HTTP request, so keep it off the event loop
+    credentials: AccessToken = await to_thread(
+        credential.get_token, settings.flow_scope
+    )
     return credentials.token
 
 
