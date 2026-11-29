@@ -2,6 +2,8 @@
 
 from asyncio import to_thread
 from datetime import datetime
+from functools import lru_cache
+from threading import Lock
 from typing import List, Optional
 
 import allen_powerplatform_client
@@ -53,13 +55,54 @@ async def get_health() -> HealthCheck:
     return HealthCheck()
 
 
-@cache(expire=3500)
+# Held while getting a token, so when a new one is needed, one caller
+# requests it and concurrent callers wait for it instead of each requesting
+# their own
+_token_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def get_credential() -> ClientSecretCredential:
+    """
+    Credential shared by all requests. It keeps its access tokens in memory
+    and only requests a new one shortly before the current one expires.
+
+    Returns
+    -------
+    ClientSecretCredential
+
+    """
+    return ClientSecretCredential(
+        tenant_id=settings.tenant_id,
+        client_id=settings.client_id,
+        client_secret=settings.client_secret.get_secret_value(),
+    )
+
+
+def get_token(scope: str) -> AccessToken:
+    """
+    Get an access token for a scope from the shared credential. This can
+    make a blocking HTTP request, so call it from a worker thread.
+
+    Parameters
+    ----------
+    scope : str
+
+    Returns
+    -------
+    AccessToken
+
+    """
+    with _token_lock:
+        return get_credential().get_token(scope)
+
+
 async def get_dataverse_access_token(
     scope_url: str = settings.dataverse_api_scope_url,
 ) -> dict:
     """
-    Get access token from either Azure or cache. Token is valid for 60 minutes.
-    We set cache ttl to 3500 seconds.
+    Get an access token for a Dataverse environment from the shared
+    credential.
 
     Parameters
     ----------
@@ -73,39 +116,27 @@ async def get_dataverse_access_token(
       A dictionary representation of the AccessToken
 
     """
-    credential = ClientSecretCredential(
-        tenant_id=settings.tenant_id,
-        client_id=settings.client_id,
-        client_secret=settings.client_secret.get_secret_value(),
-    )
-    # get_token makes a blocking HTTP request, so keep it off the event loop
-    access_token = await to_thread(credential.get_token, scope_url)
+    # get_token can make a blocking HTTP request, so keep it off the event
+    # loop
+    access_token = await to_thread(get_token, scope_url)
     return {"token": access_token.token, "expires_on": access_token.expires_on}
 
 
 # TODO: We should switch to using the Python Dataverse API for reading data
 #  instead of interacting with PowerAutomate flows.
-@cache(expire=3500)
 async def get_access_token() -> str:
     """
-    Get access token from either Azure or cache. Token is valid for 60 minutes.
-    We set cache ttl to 3500 seconds.
+    Get an access token for Power Automate from the shared credential.
 
     Returns
     -------
     str
 
     """
-    credential = ClientSecretCredential(
-        tenant_id=settings.tenant_id,
-        client_id=settings.client_id,
-        client_secret=settings.client_secret.get_secret_value(),
-    )
-    # get_token makes a blocking HTTP request, so keep it off the event loop
-    credentials: AccessToken = await to_thread(
-        credential.get_token, settings.flow_scope
-    )
-    return credentials.token
+    # get_token can make a blocking HTTP request, so keep it off the event
+    # loop
+    access_token = await to_thread(get_token, settings.flow_scope)
+    return access_token.token
 
 
 @router.get(
