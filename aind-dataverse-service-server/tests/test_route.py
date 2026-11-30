@@ -1,13 +1,17 @@
 """Test routes"""
 
+import asyncio
 import json
+import time
 from datetime import datetime
 from typing import List
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from allen_powerplatform_client.exceptions import NotFoundException
 from azure.core.credentials import AccessToken
+from azure.identity import ClientSecretCredential
+from fastapi_cache.key_builder import default_key_builder
 from PowerPlatform.Dataverse.models import Record
 from starlette.testclient import TestClient
 
@@ -20,8 +24,58 @@ from aind_dataverse_service_server.route import (
     get_histology_data,
     get_imaging_data,
     get_water_restriction_data,
+    key_builder_without_credential,
 )
 from tests.conftest import RESOURCES_DIR
+
+
+class TestKeyBuilderWithoutCredential:
+    """Tests key_builder_without_credential"""
+
+    @staticmethod
+    def key(func, *args, **kwargs) -> str:
+        """Key for a call of func"""
+        return key_builder_without_credential(
+            func, "fastapi-cache:", args=args, kwargs=kwargs
+        )
+
+    @staticmethod
+    def default_key(func, *args, **kwargs) -> str:
+        """Key the default key builder gives a call of func"""
+        return default_key_builder(
+            func, "fastapi-cache:", args=args, kwargs=kwargs
+        )
+
+    def test_ignores_credential(self):
+        """Tests different credentials, positional or keyword, give the key
+        the call had before the function took a credential"""
+        first = ClientSecretCredential("tenant-id", "client-id", "secret")
+        second = ClientSecretCredential("tenant-id", "client-id", "secret")
+        assert self.default_key(get_funding_data) == self.key(
+            get_funding_data, first
+        )
+        assert self.default_key(
+            get_water_restriction_data, mouse_id="858802"
+        ) == self.key(
+            get_water_restriction_data, mouse_id="858802", credential=second
+        )
+
+    def test_keeps_other_arguments(self):
+        """Tests arguments other than the credential still change the key"""
+        credential = ClientSecretCredential("tenant-id", "client-id", "secret")
+        assert self.key(
+            get_histology_data,
+            subject_id="782745",
+            start_date_gte=None,
+            end_date_lte=None,
+            credential=credential,
+        ) != self.key(
+            get_histology_data,
+            subject_id="886598",
+            start_date_gte=None,
+            end_date_lte=None,
+            credential=credential,
+        )
 
 
 class TestRoute:
@@ -33,60 +87,104 @@ class TestRoute:
         assert 200 == response.status_code
         assert "OK" == response.json()["status"]
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
-    async def test_get_access_token(self, mock_azure_credentials: MagicMock):
-        """Tests get_access_token method"""
-        mock_azure_credentials.return_value.get_token.return_value = (
-            AccessToken(token="abc", expires_on=100)
+    async def test_get_access_token_concurrent_calls(self):
+        """Tests concurrent token requests, for both scopes, get tokens from
+        the credential one at a time, so a new token is only requested
+        once"""
+        in_flight = []
+        overlapped = []
+
+        def get_token(*args):
+            """Record whether another get_token call was running"""
+            overlapped.append(bool(in_flight))
+            in_flight.append(1)
+            time.sleep(0.001)
+            in_flight.pop()
+            return AccessToken(token="abc", expires_on=100)
+
+        credential = MagicMock()
+        credential.get_token.side_effect = get_token
+        results = await asyncio.gather(
+            *[get_access_token(credential) for _ in range(16)],
+            *[get_dataverse_access_token(credential) for _ in range(16)],
         )
-        token = await get_access_token()
-        mock_azure_credentials.assert_has_calls(
-            [
-                call(
-                    tenant_id="example_tenant_id",
-                    client_id="example_client_id",
-                    client_secret="example_client_secret",
-                ),
-                call().get_token(
-                    "https://service.flow.microsoft.com//.default"
-                ),
-            ]
+        assert ["abc"] * 16 == results[:16]
+        assert all(r["token"] == "abc" for r in results[16:])
+        assert 32 == credential.get_token.call_count
+        assert not any(overlapped)
+
+    async def test_get_access_token_runs_off_event_loop(self):
+        """Tests the blocking token request runs in a worker thread, not
+        on the event loop"""
+        running_loops = []
+
+        def get_token(*args):
+            """Record the event loop running in this thread, if any"""
+            try:
+                running_loops.append(asyncio.get_running_loop())
+            except RuntimeError:
+                running_loops.append(None)
+            return AccessToken(token="abc", expires_on=100)
+
+        credential = MagicMock()
+        credential.get_token.side_effect = get_token
+        assert "abc" == await get_access_token(credential)
+        assert [None] == running_loops
+
+    async def test_get_access_token(self):
+        """Tests get_access_token requests the Power Automate scope from the
+        credential"""
+        credential = MagicMock()
+        credential.get_token.return_value = AccessToken(
+            token="abc", expires_on=100
+        )
+        token = await get_access_token(credential)
+        credential.get_token.assert_called_once_with(
+            "https://service.flow.microsoft.com//.default"
         )
         assert "abc" == token
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
-    async def test_get_dataverse_access_token(
-        self, mock_azure_credentials: MagicMock
-    ):
-        """Tests get_dataverse_access_token method"""
-        mock_azure_credentials.return_value.get_token.return_value = (
-            AccessToken(token="abc", expires_on=100)
+    async def test_get_dataverse_access_token_runs_off_event_loop(self):
+        """Tests the blocking token request runs in a worker thread, not
+        on the event loop"""
+        running_loops = []
+
+        def get_token(*args):
+            """Record the event loop running in this thread, if any"""
+            try:
+                running_loops.append(asyncio.get_running_loop())
+            except RuntimeError:
+                running_loops.append(None)
+            return AccessToken(token="abc", expires_on=100)
+
+        credential = MagicMock()
+        credential.get_token.side_effect = get_token
+        assert "abc" == (await get_dataverse_access_token(credential))["token"]
+        assert [None] == running_loops
+
+    async def test_get_dataverse_access_token(self):
+        """Tests get_dataverse_access_token requests the default Dataverse
+        scope from the credential"""
+        credential = MagicMock()
+        credential.get_token.return_value = AccessToken(
+            token="abc", expires_on=100
         )
-        access_token = await get_dataverse_access_token()
-        mock_azure_credentials.assert_has_calls(
-            [
-                call(
-                    tenant_id="example_tenant_id",
-                    client_id="example_client_id",
-                    client_secret="example_client_secret",
-                ),
-                call().get_token("http://example.com/.default"),
-            ]
+        access_token = await get_dataverse_access_token(credential)
+        credential.get_token.assert_called_once_with(
+            "http://example.com/.default"
         )
         assert {"token": "abc", "expires_on": 100} == access_token
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
-    async def test_get_dataverse_access_token_with_scope(
-        self, mock_azure_credentials: MagicMock
-    ):
+    async def test_get_dataverse_access_token_with_scope(self):
         """Tests get_dataverse_access_token requests the given scope"""
-        mock_azure_credentials.return_value.get_token.return_value = (
-            AccessToken(token="abc", expires_on=100)
+        credential = MagicMock()
+        credential.get_token.return_value = AccessToken(
+            token="abc", expires_on=100
         )
         await get_dataverse_access_token(
-            scope_url="http://new.example.com/.default"
+            credential, scope_url="http://new.example.com/.default"
         )
-        mock_azure_credentials.return_value.get_token.assert_called_once_with(
+        credential.get_token.assert_called_once_with(
             "http://new.example.com/.default"
         )
 
@@ -119,6 +217,7 @@ class TestRoute:
         assert 200 == response.status_code
         assert isinstance(response.json(), list)
         assert len(response.json()) == 2
+        mock_get_token.assert_awaited_once_with(client.app.state.credential)
 
     @patch(
         "aind_dataverse_service_server.route."
@@ -192,6 +291,7 @@ class TestRoute:
         assert isinstance(response.json(), list)
         assert len(response.json()) == 3
         assert response.json()[0]["entitysetname"] == "cr138_projects"
+        mock_get_token.assert_awaited_once_with(client.app.state.credential)
 
     @patch(
         "aind_dataverse_service_server.route."
@@ -256,40 +356,38 @@ class TestRoute:
         assert isinstance(response.json(), list)
         assert len(response.json()) == 2
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
     @patch("aind_dataverse_service_server.route.DataverseClient")
     async def test_get_funding_data(
         self,
         mock_dataverse_client: MagicMock,
-        mock_azure_credentials: MagicMock,
         client: TestClient,
         mock_funding_records,
     ):
         """Tests get_funding_data method"""
-        mock_azure_credentials.return_value = MagicMock()
+        credential = MagicMock()
         mock_instance = (
             mock_dataverse_client.return_value.__enter__.return_value
         )
         mock_instance.query.sql.return_value = mock_funding_records
-        response = await get_funding_data()
+        response = await get_funding_data(credential=credential)
         assert [r.data for r in mock_funding_records] == response
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
     @patch("aind_dataverse_service_server.route.DataverseClient")
     async def test_get_water_restriction_data(
         self,
         mock_dataverse_client: MagicMock,
-        mock_azure_credentials: MagicMock,
         client: TestClient,
         mock_water_restriction_records,
     ):
         """Tests get_water_restriction_data method"""
-        mock_azure_credentials.return_value = MagicMock()
+        credential = MagicMock()
         mock_instance = (
             mock_dataverse_client.return_value.__enter__.return_value
         )
         mock_instance.query.sql.return_value = mock_water_restriction_records
-        response = await get_water_restriction_data(mouse_id="858802")
+        response = await get_water_restriction_data(
+            mouse_id="858802", credential=credential
+        )
         assert [r.data for r in mock_water_restriction_records] == response
 
     @patch("aind_dataverse_service_server.route.get_funding_data")
@@ -327,6 +425,9 @@ class TestRoute:
         ]
         assert 200 == response.status_code
         assert expected_response == response.json()
+        mock_get_funding_data.assert_awaited_once_with(
+            credential=client.app.state.credential
+        )
 
     @patch("aind_dataverse_service_server.route.get_water_restriction_data")
     async def test_get_water_restriction_200(
@@ -341,6 +442,9 @@ class TestRoute:
         ]
         response = client.get(
             "/water_restriction", params={"mouse_id": "858802"}
+        )
+        mock_get_water_restriction_data.assert_awaited_once_with(
+            mouse_id="858802", credential=client.app.state.credential
         )
         expected_response = [
             {
@@ -396,18 +500,17 @@ class TestRoute:
         mock_client.query.fetchxml.return_value.execute_pages.return_value = []
         assert [] == _fetch_single_page(mock_client, "<fetch />")
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
     @patch("aind_dataverse_service_server.route.DataverseClient")
     async def test_get_histology_data(
         self,
         mock_dataverse_client: MagicMock,
-        mock_azure_credentials: MagicMock,
         mock_delipidation_records: List[Record],
     ):
         """Tests get_histology_data runs the delipidation query against the
         new environment"""
-        mock_azure_credentials.return_value.get_token.return_value = (
-            AccessToken(token="abc", expires_on=100)
+        credential = MagicMock()
+        credential.get_token.return_value = AccessToken(
+            token="abc", expires_on=100
         )
         mock_instance = (
             mock_dataverse_client.return_value.__enter__.return_value
@@ -415,7 +518,10 @@ class TestRoute:
         mock_pages = mock_instance.query.fetchxml.return_value.execute_pages
         mock_pages.return_value = [mock_delipidation_records]
         response = await get_histology_data(
-            subject_id="782745", start_date_gte=None, end_date_lte=None
+            subject_id="782745",
+            start_date_gte=None,
+            end_date_lte=None,
+            credential=credential,
         )
         assert [r.data for r in mock_delipidation_records] == response
         assert 1 == mock_instance.query.fetchxml.call_count
@@ -423,7 +529,7 @@ class TestRoute:
             "http://new.example.com"
             == mock_dataverse_client.call_args.kwargs["base_url"]
         )
-        mock_azure_credentials.return_value.get_token.assert_called_once_with(
+        credential.get_token.assert_called_once_with(
             "http://new.example.com/.default"
         )
 
@@ -480,6 +586,7 @@ class TestRoute:
             ],
         } == body[0]
         kwargs = mock_get_histology_data.call_args.kwargs
+        assert client.app.state.credential is kwargs["credential"]
         assert ("782745", datetime(2026, 9, 1), None) == (
             kwargs["subject_id"],
             kwargs["start_date_gte"],
@@ -494,17 +601,16 @@ class TestRoute:
         response = client.get("/histology", params=params)
         assert 422 == response.status_code
 
-    @patch("aind_dataverse_service_server.route.ClientSecretCredential")
     @patch("aind_dataverse_service_server.route.DataverseClient")
     async def test_get_imaging_data(
         self,
         mock_dataverse_client: MagicMock,
-        mock_azure_credentials: MagicMock,
     ):
         """Tests get_imaging_data runs the imaging query against the new
         environment"""
-        mock_azure_credentials.return_value.get_token.return_value = (
-            AccessToken(token="abc", expires_on=100)
+        credential = MagicMock()
+        credential.get_token.return_value = AccessToken(
+            token="abc", expires_on=100
         )
         mock_instance = (
             mock_dataverse_client.return_value.__enter__.return_value
@@ -513,7 +619,10 @@ class TestRoute:
         mock_pages = mock_instance.query.fetchxml.return_value.execute_pages
         mock_pages.return_value = [[record]]
         response = await get_imaging_data(
-            subject_id="886598", start_date_gte=None, end_date_lte=None
+            subject_id="886598",
+            start_date_gte=None,
+            end_date_lte=None,
+            credential=credential,
         )
         assert [{"subject_id": "886598"}] == response
         assert "aibs_wholebrainimaging" in (
@@ -565,6 +674,7 @@ class TestRoute:
             }
         ] == response.json()
         kwargs = mock_get_imaging_data.call_args.kwargs
+        assert client.app.state.credential is kwargs["credential"]
         assert ("886598", None, datetime(2026, 10, 1)) == (
             kwargs["subject_id"],
             kwargs["start_date_gte"],

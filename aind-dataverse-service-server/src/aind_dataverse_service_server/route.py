@@ -2,14 +2,24 @@
 
 from asyncio import to_thread
 from datetime import datetime
-from typing import List, Optional
+from threading import Lock
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import allen_powerplatform_client
 from azure.core.credentials import AccessToken
 from azure.identity import ClientSecretCredential
-from fastapi import APIRouter, HTTPException, Path, Query, Request, status
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.openapi.models import Example
 from fastapi_cache.decorator import cache
+from fastapi_cache.key_builder import default_key_builder
 from PowerPlatform.Dataverse.client import DataverseClient
 
 from aind_dataverse_service_server.configs import settings
@@ -53,16 +63,76 @@ async def get_health() -> HealthCheck:
     return HealthCheck()
 
 
-@cache(expire=3500)
-async def get_dataverse_access_token(
-    scope_url: str = settings.dataverse_api_scope_url,
-) -> dict:
+# Held while getting a token, so when a new one is needed, one caller
+# requests it and concurrent callers wait for it instead of each requesting
+# their own
+_token_lock = Lock()
+
+
+def key_builder_without_credential(
+    func: Callable[..., Any],
+    namespace: str = "",
+    *,
+    request: Optional[Request] = None,
+    response: Optional[Response] = None,
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> str:
     """
-    Get access token from either Azure or cache. Token is valid for 60 minutes.
-    We set cache ttl to 3500 seconds.
+    Build the default cache key, leaving out the credential. Its repr holds
+    its memory address, so it would give each process and each restart its
+    own key. Without it, the key is the same as when the function took no
+    credential, and all replicas share one cached value.
+
+    Returns
+    -------
+    str
+
+    """
+    return default_key_builder(
+        func,
+        namespace,
+        request=request,
+        response=response,
+        args=tuple(
+            a for a in args if not isinstance(a, ClientSecretCredential)
+        ),
+        kwargs={k: v for k, v in kwargs.items() if k != "credential"},
+    )
+
+
+def get_token(credential: ClientSecretCredential, scope: str) -> AccessToken:
+    """
+    Get an access token for a scope from the shared credential. This can
+    make a blocking HTTP request, so call it from a worker thread.
 
     Parameters
     ----------
+    credential : ClientSecretCredential
+      The credential shared by all requests, created in the app lifespan.
+    scope : str
+
+    Returns
+    -------
+    AccessToken
+
+    """
+    with _token_lock:
+        return credential.get_token(scope)
+
+
+async def get_dataverse_access_token(
+    credential: ClientSecretCredential,
+    scope_url: str = settings.dataverse_api_scope_url,
+) -> dict:
+    """
+    Get an access token for a Dataverse environment from the shared
+    credential.
+
+    Parameters
+    ----------
+    credential : ClientSecretCredential
+      The credential shared by all requests, created in the app lifespan.
     scope_url : str
       The scope of the Dataverse environment the token is for. Defaults to
       the environment that holds the funding and water restriction tables.
@@ -73,34 +143,32 @@ async def get_dataverse_access_token(
       A dictionary representation of the AccessToken
 
     """
-    credential = ClientSecretCredential(
-        tenant_id=settings.tenant_id,
-        client_id=settings.client_id,
-        client_secret=settings.client_secret.get_secret_value(),
-    )
-    access_token = credential.get_token(scope_url)
+    # get_token can make a blocking HTTP request, so keep it off the event
+    # loop
+    access_token = await to_thread(get_token, credential, scope_url)
     return {"token": access_token.token, "expires_on": access_token.expires_on}
 
 
 # TODO: We should switch to using the Python Dataverse API for reading data
 #  instead of interacting with PowerAutomate flows.
-@cache(expire=3500)
-async def get_access_token() -> str:
+async def get_access_token(credential: ClientSecretCredential) -> str:
     """
-    Get access token from either Azure or cache. Token is valid for 60 minutes.
-    We set cache ttl to 3500 seconds.
+    Get an access token for Power Automate from the shared credential.
+
+    Parameters
+    ----------
+    credential : ClientSecretCredential
+      The credential shared by all requests, created in the app lifespan.
 
     Returns
     -------
     str
 
     """
-    credentials: AccessToken = ClientSecretCredential(
-        tenant_id=settings.tenant_id,
-        client_id=settings.client_id,
-        client_secret=settings.client_secret.get_secret_value(),
-    ).get_token(settings.flow_scope)
-    return credentials.token
+    # get_token can make a blocking HTTP request, so keep it off the event
+    # loop
+    access_token = await to_thread(get_token, credential, settings.flow_scope)
+    return access_token.token
 
 
 @router.get(
@@ -110,6 +178,7 @@ async def get_access_token() -> str:
 )
 @cache(expire=900)
 async def get_table(
+    request: Request,
     entity_set_table_name: str = Path(
         ...,
         description="The entity set name of the table to fetch",
@@ -148,7 +217,7 @@ async def get_table(
     ## Table Data
     Retrieve data from the specified entity set table.
     """
-    bearer_token = await get_access_token()
+    bearer_token = await get_access_token(request.app.state.credential)
     configuration = (
         allen_powerplatform_client.Configuration()
         if settings.host is None
@@ -182,12 +251,12 @@ async def get_table(
     response_model=List[EntityTableRow],
     operation_id="get_table_info",
 )
-async def get_table_info():
+async def get_table_info(request: Request):
     """
     ## Get entity table identifying information
     Retrieves identifying information for tables in an environment.
     """
-    bearer_token = await get_access_token()
+    bearer_token = await get_access_token(request.app.state.credential)
     configuration = (
         allen_powerplatform_client.Configuration()
         if settings.host is None
@@ -205,10 +274,10 @@ async def get_table_info():
     return api_response
 
 
-@cache(expire=600)
-async def get_funding_data() -> List[dict]:
+@cache(expire=600, key_builder=key_builder_without_credential)
+async def get_funding_data(credential: ClientSecretCredential) -> List[dict]:
     """Fetch funding data from Dataverse and cache the response"""
-    access_token = await get_dataverse_access_token()
+    access_token = await get_dataverse_access_token(credential)
     static_token = StaticTokenCredential(access_token)
     with DataverseClient(
         base_url=f"{settings.environment_url}", credential=static_token
@@ -227,17 +296,19 @@ async def get_funding(request: Request):
     """
     semaphore = request.app.state.semaphore
     async with semaphore:
-        rows = await get_funding_data()
+        rows = await get_funding_data(credential=request.app.state.credential)
     funding = []
     for r in rows:
         funding.append(FundingModel.model_validate(r))
     return funding
 
 
-@cache(expire=60)
-async def get_water_restriction_data(mouse_id: str) -> List[dict]:
+@cache(expire=60, key_builder=key_builder_without_credential)
+async def get_water_restriction_data(
+    mouse_id: str, credential: ClientSecretCredential
+) -> List[dict]:
     """Fetch water restriction data from Dataverse and cache the response"""
-    access_token = await get_dataverse_access_token()
+    access_token = await get_dataverse_access_token(credential)
     static_token = StaticTokenCredential(access_token)
     with DataverseClient(
         base_url=f"{settings.environment_url}", credential=static_token
@@ -271,7 +342,9 @@ async def get_water_restriction(
     """
     semaphore = request.app.state.semaphore
     async with semaphore:
-        rows = await get_water_restriction_data(mouse_id=mouse_id)
+        rows = await get_water_restriction_data(
+            mouse_id=mouse_id, credential=request.app.state.credential
+        )
     water_restrictions = []
     for r in rows:
         water_restrictions.append(WaterRestrictionModel.model_validate(r))
@@ -321,11 +394,12 @@ def _fetch_single_page(client: DataverseClient, fetchxml: str) -> List[dict]:
     return rows
 
 
-@cache(expire=600)
+@cache(expire=600, key_builder=key_builder_without_credential)
 async def get_histology_data(
     subject_id: str,
     start_date_gte: Optional[datetime],
     end_date_lte: Optional[datetime],
+    credential: ClientSecretCredential,
 ) -> List[dict]:
     """
     Fetch delipidation rows from the new Dataverse environment and cache the
@@ -339,6 +413,8 @@ async def get_histology_data(
       Only return records created on or after this time.
     end_date_lte : Optional[datetime]
       Only return records created on or before this time.
+    credential : ClientSecretCredential
+      The credential shared by all requests, created in the app lifespan.
 
     Returns
     -------
@@ -346,7 +422,7 @@ async def get_histology_data(
       The delipidation rows as dictionaries.
     """
     access_token = await get_dataverse_access_token(
-        scope_url=settings.new_dataverse_api_scope_url
+        credential, scope_url=settings.new_dataverse_api_scope_url
     )
     static_token = StaticTokenCredential(access_token)
     with DataverseClient(
@@ -420,17 +496,19 @@ async def get_histology(
             subject_id=subject_id,
             start_date_gte=start_date_gte,
             end_date_lte=end_date_lte,
+            credential=request.app.state.credential,
         )
     # Grouping runs in a worker thread so large results don't block the
     # event loop.
     return await to_thread(group_delipidation_rows, data)
 
 
-@cache(expire=600)
+@cache(expire=600, key_builder=key_builder_without_credential)
 async def get_imaging_data(
     subject_id: str,
     start_date_gte: Optional[datetime],
     end_date_lte: Optional[datetime],
+    credential: ClientSecretCredential,
 ) -> List[dict]:
     """
     Fetch whole brain imaging rows from the new Dataverse environment and
@@ -444,6 +522,8 @@ async def get_imaging_data(
       Only return records created on or after this time.
     end_date_lte : Optional[datetime]
       Only return records created on or before this time.
+    credential : ClientSecretCredential
+      The credential shared by all requests, created in the app lifespan.
 
     Returns
     -------
@@ -451,7 +531,7 @@ async def get_imaging_data(
       The imaging rows as dictionaries.
     """
     access_token = await get_dataverse_access_token(
-        scope_url=settings.new_dataverse_api_scope_url
+        credential, scope_url=settings.new_dataverse_api_scope_url
     )
     static_token = StaticTokenCredential(access_token)
     with DataverseClient(
@@ -524,5 +604,6 @@ async def get_smartspim_imaging(
             subject_id=subject_id,
             start_date_gte=start_date_gte,
             end_date_lte=end_date_lte,
+            credential=request.app.state.credential,
         )
     return imaging_rows_to_models(data)
