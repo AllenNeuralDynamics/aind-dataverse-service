@@ -332,6 +332,95 @@ class TestRoute:
         "allen_powerplatform_client.ApiClient"
     )
     @patch("aind_dataverse_service_server.route.get_access_token")
+    def test_get_table_info_exception_response(
+        self,
+        mock_get_token: MagicMock,
+        mock_api_client: MagicMock,
+        mock_default_api: MagicMock,
+        client: TestClient,
+    ):
+        """Tests error is properly handled during table info retrieval"""
+
+        mock_get_token.return_value = "mock_token"
+        mock_instance = MagicMock()
+
+        mock_http_resp = MagicMock()
+        mock_http_resp.status = 404
+        mock_http_resp.reason = "Not Found"
+        not_found_exception = NotFoundException(
+            http_resp=mock_http_resp,
+            body="",
+            data=None,
+        )
+        not_found_exception.status = 404
+        not_found_exception.reason = "Not Found"
+
+        mock_instance.get_table_names.side_effect = not_found_exception
+        mock_default_api.return_value = mock_instance
+        mock_api_client.return_value.__enter__.return_value = MagicMock()
+
+        response = client.get("/tables")
+        assert 404 == response.status_code
+        assert "Error fetching table info" in response.json()["detail"]
+
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.DefaultApi"
+    )
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.ApiClient"
+    )
+    @patch("aind_dataverse_service_server.route.get_access_token")
+    def test_table_requests_run_off_event_loop(
+        self,
+        mock_get_token: MagicMock,
+        mock_api_client: MagicMock,
+        mock_default_api: MagicMock,
+        client: TestClient,
+        mock_table_data,
+        mock_entity_table_rows,
+    ):
+        """Tests the blocking table requests run in a worker thread, not on
+        the event loop"""
+        running_loops = []
+
+        def record_loop(return_value):
+            """Return a side effect that records the event loop running in
+            its thread, if any"""
+
+            def side_effect(*args, **kwargs):
+                """Record the running loop and return the value"""
+                try:
+                    running_loops.append(asyncio.get_running_loop())
+                except RuntimeError:
+                    running_loops.append(None)
+                return return_value
+
+            return side_effect
+
+        mock_get_token.return_value = "mock_token"
+        mock_instance = MagicMock()
+        mock_instance.get_table_data.side_effect = record_loop(mock_table_data)
+        mock_instance.get_table_names.side_effect = record_loop(
+            mock_entity_table_rows
+        )
+        mock_default_api.return_value = mock_instance
+        mock_api_client.return_value.__enter__.return_value = MagicMock()
+
+        assert 200 == client.get("/tables/cr138_projects").status_code
+        assert 200 == client.get("/tables").status_code
+        assert [None, None] == running_loops
+
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.DefaultApi"
+    )
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.ApiClient"
+    )
+    @patch("aind_dataverse_service_server.route.get_access_token")
     def test_get_table_data_with_query_params(
         self,
         mock_get_token: MagicMock,
