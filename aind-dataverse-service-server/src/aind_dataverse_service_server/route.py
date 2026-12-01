@@ -235,8 +235,13 @@ async def get_table(
                 columns=columns,
                 filter=filter,
             )
-            api_response = api_instance.get_table_data(
-                api_version=api_version, body=body, _request_timeout=10
+            # The client makes a blocking HTTP request, so keep it off the
+            # event loop
+            api_response = await to_thread(
+                api_instance.get_table_data,
+                api_version=api_version,
+                body=body,
+                _request_timeout=10,
             )
         except allen_powerplatform_client.exceptions.ApiException as e:
             raise HTTPException(
@@ -251,6 +256,7 @@ async def get_table(
     response_model=List[EntityTableRow],
     operation_id="get_table_info",
 )
+@cache(expire=900)
 async def get_table_info(request: Request):
     """
     ## Get entity table identifying information
@@ -268,7 +274,11 @@ async def get_table_info(request: Request):
     with allen_powerplatform_client.ApiClient(configuration) as api_client:
         api_instance = allen_powerplatform_client.DefaultApi(api_client)
         api_version = settings.api_version
-        api_response = api_instance.get_table_names(api_version)
+        # The client makes a blocking HTTP request, so keep it off the event
+        # loop
+        api_response = await to_thread(
+            api_instance.get_table_names, api_version
+        )
         if api_response is None:
             api_response = []
     return api_response
