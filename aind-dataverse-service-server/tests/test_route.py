@@ -332,6 +332,46 @@ class TestRoute:
         "allen_powerplatform_client.ApiClient"
     )
     @patch("aind_dataverse_service_server.route.get_access_token")
+    def test_get_table_info_exception_response(
+        self,
+        mock_get_token: MagicMock,
+        mock_api_client: MagicMock,
+        mock_default_api: MagicMock,
+        client: TestClient,
+    ):
+        """Tests error is properly handled during table info retrieval"""
+
+        mock_get_token.return_value = "mock_token"
+        mock_instance = MagicMock()
+
+        mock_http_resp = MagicMock()
+        mock_http_resp.status = 404
+        mock_http_resp.reason = "Not Found"
+        not_found_exception = NotFoundException(
+            http_resp=mock_http_resp,
+            body="",
+            data=None,
+        )
+        not_found_exception.status = 404
+        not_found_exception.reason = "Not Found"
+
+        mock_instance.get_table_names.side_effect = not_found_exception
+        mock_default_api.return_value = mock_instance
+        mock_api_client.return_value.__enter__.return_value = MagicMock()
+
+        response = client.get("/tables")
+        assert 404 == response.status_code
+        assert "Error fetching table info" in response.json()["detail"]
+
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.DefaultApi"
+    )
+    @patch(
+        "aind_dataverse_service_server.route."
+        "allen_powerplatform_client.ApiClient"
+    )
+    @patch("aind_dataverse_service_server.route.get_access_token")
     def test_table_requests_run_off_event_loop(
         self,
         mock_get_token: MagicMock,

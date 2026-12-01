@@ -273,12 +273,18 @@ async def get_table_info(request: Request):
     configuration.access_token = bearer_token
     with allen_powerplatform_client.ApiClient(configuration) as api_client:
         api_instance = allen_powerplatform_client.DefaultApi(api_client)
-        api_version = settings.api_version
-        # The client makes a blocking HTTP request, so keep it off the event
-        # loop
-        api_response = await to_thread(
-            api_instance.get_table_names, api_version
-        )
+        try:
+            api_version = settings.api_version
+            # The client makes a blocking HTTP request, so keep it off the
+            # event loop
+            api_response = await to_thread(
+                api_instance.get_table_names, api_version
+            )
+        except allen_powerplatform_client.exceptions.ApiException as e:
+            raise HTTPException(
+                status_code=e.status,
+                detail=f"Error fetching table info: {e.reason}",
+            )
         if api_response is None:
             api_response = []
     return api_response
