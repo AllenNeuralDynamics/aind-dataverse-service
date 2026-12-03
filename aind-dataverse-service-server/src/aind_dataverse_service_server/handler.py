@@ -222,6 +222,11 @@ def delipidation_fetchxml(
         <attribute name="cr138_batchnumber" alias="batch_number" />
         <attribute name="createdon" alias="batch_created_on" />
         {date_filter}
+        <link-entity name="systemuser"
+                     from="systemuserid" to="cr138_batchowner"
+                     link-type="outer" alias="u">
+          <attribute name="fullname" alias="modified_by" />
+        </link-entity>
         <link-entity name="cr138_delipidationbatchstep"
                      from="cr138_batch" to="cr138_batchid"
                      link-type="outer" alias="s">
@@ -234,11 +239,6 @@ def delipidation_fetchxml(
           <attribute name="cr138_startdate" alias="start_time" />
           <attribute name="cr138_enddate" alias="end_time" />
           <attribute name="cr138_notes" alias="notes" />
-          <link-entity name="systemuser"
-                       from="systemuserid" to="cr138_completedby"
-                       link-type="outer" alias="u">
-            <attribute name="fullname" alias="modified_by" />
-          </link-entity>
           <link-entity name="cr138_delipidationstepreagentlot"
                        from="cr138_delipidationbatchstep"
                        to="cr138_delipidationbatchstepid"
